@@ -264,6 +264,14 @@ pub struct Dispute {
     /// #170: ledger timestamp after which either party may trigger the
     /// deterministic fallback resolution.
     pub dispute_deadline: u64,
+    pub evidence_hashes: Vec<BytesN<32>>,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MutualCancelRequest {
+    pub requested_by: Address,
+    pub client_share_bps: u32,
 }
 
 #[contracttype]
@@ -387,7 +395,9 @@ pub enum DataKey {
     ClientStats(Address),
     Dispute(u64),
     DisputesByJob(u64),
+    MutualCancel(u64),
     SkillVerification(u64),
+    RevokedSkillVerification(u64),
     SkillVerificationsByAgent(Address),
     SkillAgents(String),
     PlatformStats,
@@ -535,6 +545,10 @@ pub enum Error {
     SkillNotInVerifierScope = 68,
     VerifierAlreadyRegistered = 69,
     VerifierNotFound = 70,
+    TooManyDisputeEvidence = 71,
+    MutualCancelAlreadyRequested = 72,
+    MutualCancelNotRequested = 73,
+    InvalidJobUpdate = 74,
 }
 
 /// #172: Minimum TTL (in ledgers) we keep on persistent records.  At ~5s per
@@ -563,6 +577,7 @@ pub const MAX_DISPUTE_REASON_LEN: u32 = 500;
 /// `raise_dispute`.  Longer URIs are rejected with
 /// `Error::DisputeTextTooLong`.
 pub const MAX_DISPUTE_EVIDENCE_URI_LEN: u32 = 256;
+pub const MAX_DISPUTE_EVIDENCE_ITEMS: u32 = 10;
 pub const MAX_CATEGORY_NAME_LEN: u32 = 64;
 /// #115: Default number of days after a dispute is raised before the fallback
 /// resolution may be triggered.
@@ -1156,6 +1171,88 @@ impl AiAgentMarketplace {
         Ok(())
     }
 
+    /// Revoke a skill attestation by its verifier or the contract admin.
+    pub fn revoke_skill(
+        env: Env,
+        caller: Address,
+        agent_id: u64,
+        skill: String,
+        reason_hash: BytesN<32>,
+    ) -> Result<(), Error> {
+        caller.require_auth();
+        Self::extend_instance_ttl(&env);
+        let config = Self::get_config(&env)?;
+        let mut agent = Self::get_agent(&env, agent_id)?;
+        let verification_ids: Vec<u64> = env.storage().instance()
+            .get(&DataKey::SkillVerificationsByAgent(agent.owner.clone()))
+            .unwrap_or(Vec::new(&env));
+
+        let mut found = false;
+        let mut authorized_verifier = false;
+        for verification_id in verification_ids.iter() {
+            if let Some(verification) = env.storage().instance()
+                .get::<DataKey, SkillVerification>(&DataKey::SkillVerification(verification_id))
+            {
+                let revoked: bool = env.storage().instance()
+                    .get(&DataKey::RevokedSkillVerification(verification_id))
+                    .unwrap_or(false);
+                if verification.skill == skill && !revoked {
+                    found = true;
+                    if verification.verified_by == caller {
+                        authorized_verifier = true;
+                    }
+                }
+            }
+        }
+        if !found {
+            return Err(Error::InvalidSkill);
+        }
+        if caller != config.admin && !authorized_verifier {
+            return Err(Error::Unauthorized);
+        }
+
+        for verification_id in verification_ids.iter() {
+            if let Some(verification) = env.storage().instance()
+                .get::<DataKey, SkillVerification>(&DataKey::SkillVerification(verification_id))
+            {
+                if verification.skill == skill
+                    && (caller == config.admin || verification.verified_by == caller)
+                {
+                    env.storage().instance().set(
+                        &DataKey::RevokedSkillVerification(verification_id),
+                        &true,
+                    );
+                }
+            }
+        }
+        let now = env.ledger().timestamp();
+        let mut remains_verified = false;
+        for verification_id in verification_ids.iter() {
+            if let Some(verification) = env.storage().instance()
+                .get::<DataKey, SkillVerification>(&DataKey::SkillVerification(verification_id))
+            {
+                let revoked: bool = env.storage().instance()
+                    .get(&DataKey::RevokedSkillVerification(verification_id))
+                    .unwrap_or(false);
+                if verification.skill == skill
+                    && !revoked
+                    && verification.expires_at > now
+                    && !Self::is_verifier_demoted(&env, &verification.verified_by)
+                {
+                    remains_verified = true;
+                    break;
+                }
+            }
+        }
+        agent.skills_verified.set(skill.clone(), remains_verified);
+        env.storage().instance().set(&DataKey::Agent(agent_id), &agent);
+        env.events().publish(
+            (symbol_short!("skill_rev"), agent_id, skill.clone()),
+            (agent_id, skill, caller, reason_hash),
+        );
+        Ok(())
+    }
+
     /// Post a new job
     pub fn post_job(
         env: Env,
@@ -1371,6 +1468,150 @@ impl AiAgentMarketplace {
             (job_id, client),
         );
 
+        Ok(())
+    }
+
+    /// Update an open job's description and/or extend its deadline.
+    pub fn update_job(
+        env: Env,
+        client: Address,
+        job_id: u64,
+        description: Option<String>,
+        deadline_days: Option<u64>,
+    ) -> Result<(), Error> {
+        client.require_auth();
+        Self::extend_instance_ttl(&env);
+        let config = Self::get_config(&env)?;
+        let mut job = Self::get_job(&env, job_id)?;
+        if job.client != client {
+            return Err(Error::Unauthorized);
+        }
+        if job.status != JobStatus::Open {
+            return Err(Error::JobNotOpen);
+        }
+        if description.is_none() && deadline_days.is_none() {
+            return Err(Error::InvalidJobUpdate);
+        }
+
+        if let Some(new_description) = description {
+            job.description = new_description;
+        }
+        if let Some(days) = deadline_days {
+            if days == 0 || days > config.max_deadline_days {
+                return Err(Error::InvalidDeadline);
+            }
+            let new_deadline = job.created_at
+                .checked_add(days.checked_mul(86_400).ok_or(Error::InvalidDeadline)?)
+                .ok_or(Error::InvalidDeadline)?;
+            if new_deadline <= job.deadline {
+                return Err(Error::InvalidDeadline);
+            }
+            let bids: Vec<u64> = env.storage().instance()
+                .get(&DataKey::BidsByJob(job_id))
+                .unwrap_or(Vec::new(&env));
+            for bid_id in bids.iter() {
+                let bid = Self::get_bid(&env, bid_id)?;
+                if bid.status == BidStatus::Pending && bid.proposed_timeline > new_deadline {
+                    return Err(Error::InvalidDeadline);
+                }
+            }
+            job.deadline = new_deadline;
+        }
+
+        env.storage().instance().set(&DataKey::Job(job_id), &job);
+        env.events().publish(
+            (symbol_short!("job_upd"), job_id, client.clone()),
+            (job_id, client, job.description, job.deadline),
+        );
+        Ok(())
+    }
+
+    /// Propose the client share of an agreed mutual-cancellation refund.
+    pub fn request_mutual_cancel(
+        env: Env,
+        requester: Address,
+        job_id: u64,
+        client_share_bps: u32,
+    ) -> Result<(), Error> {
+        requester.require_auth();
+        Self::extend_instance_ttl(&env);
+        let job = Self::get_job(&env, job_id)?;
+        if job.status != JobStatus::InProgress {
+            return Err(Error::JobNotInProgress);
+        }
+        if requester != job.client && job.assigned_agent != Some(requester.clone()) {
+            return Err(Error::Unauthorized);
+        }
+        if client_share_bps > 10_000 {
+            return Err(Error::InvalidSplit);
+        }
+        if env.storage().instance().has(&DataKey::MutualCancel(job_id)) {
+            return Err(Error::MutualCancelAlreadyRequested);
+        }
+        let request = MutualCancelRequest {
+            requested_by: requester.clone(),
+            client_share_bps,
+        };
+        env.storage().instance().set(&DataKey::MutualCancel(job_id), &request);
+        env.events().publish(
+            (symbol_short!("mut_req"), job_id, requester.clone()),
+            (job_id, requester, client_share_bps),
+        );
+        Ok(())
+    }
+
+    /// Confirm the counterparty's mutual-cancellation proposal and refund escrow.
+    pub fn confirm_mutual_cancel(
+        env: Env,
+        confirmer: Address,
+        job_id: u64,
+    ) -> Result<(), Error> {
+        confirmer.require_auth();
+        Self::extend_instance_ttl(&env);
+        let config = Self::get_config(&env)?;
+        let mut job = Self::get_job(&env, job_id)?;
+        if job.status != JobStatus::InProgress {
+            return Err(Error::JobNotInProgress);
+        }
+        if confirmer != job.client && job.assigned_agent != Some(confirmer.clone()) {
+            return Err(Error::Unauthorized);
+        }
+        let request: MutualCancelRequest = env.storage().instance()
+            .get(&DataKey::MutualCancel(job_id))
+            .ok_or(Error::MutualCancelNotRequested)?;
+        if request.requested_by == confirmer {
+            return Err(Error::Unauthorized);
+        }
+        let escrow_id: u64 = env.storage().instance()
+            .get(&DataKey::EscrowByJob(job_id))
+            .ok_or(Error::EscrowNotFound)?;
+        let mut escrow = Self::get_escrow(&env, escrow_id)?;
+        if escrow.status != EscrowStatus::Funded {
+            return Err(Error::EscrowNotFunded);
+        }
+        let client_amount = escrow.amount
+            .checked_mul(request.client_share_bps as i128)
+            .ok_or(Error::InvalidBudget)?
+            / 10_000;
+        let agent_amount = escrow.amount.checked_sub(client_amount).ok_or(Error::InvalidBudget)?;
+
+        job.status = JobStatus::Cancelled;
+        escrow.status = EscrowStatus::Refunded;
+        escrow.released_at = Some(env.ledger().timestamp());
+        env.storage().instance().set(&DataKey::Job(job_id), &job);
+        env.storage().instance().set(&DataKey::Escrow(escrow_id), &escrow);
+        env.storage().instance().remove(&DataKey::MutualCancel(job_id));
+        let mut updated_config = config;
+        updated_config.total_locked_escrow =
+            (updated_config.total_locked_escrow - job.escrow_amount).max(0);
+        env.storage().instance().set(&DataKey::Config, &updated_config);
+        Self::decr_active_jobs(&env, &escrow.agent);
+        Self::payout_or_claim_token(&env, job_id, &escrow.token, &escrow.client, client_amount);
+        Self::payout_or_claim_token(&env, job_id, &escrow.token, &escrow.agent, agent_amount);
+        env.events().publish(
+            (symbol_short!("mut_done"), job_id, confirmer.clone()),
+            (job_id, confirmer, client_amount, agent_amount),
+        );
         Ok(())
     }
 
@@ -2122,6 +2363,7 @@ impl AiAgentMarketplace {
             created_at: now,
             resolved_at: None,
             dispute_deadline,
+            evidence_hashes: Vec::new(&env),
         };
 
         env.storage().instance().set(&DataKey::Dispute(dispute_id), &dispute);
@@ -2162,6 +2404,35 @@ impl AiAgentMarketplace {
         );
 
         Ok(dispute_id)
+    }
+
+    /// Add a hash to an open dispute's evidence record.
+    pub fn add_dispute_evidence(
+        env: Env,
+        party: Address,
+        dispute_id: u64,
+        evidence_hash: BytesN<32>,
+    ) -> Result<(), Error> {
+        party.require_auth();
+        Self::extend_instance_ttl(&env);
+        let mut dispute = Self::get_dispute(&env, dispute_id)?;
+        if dispute.status != DisputeStatus::Open && dispute.status != DisputeStatus::UnderReview {
+            return Err(Error::DisputeResolved);
+        }
+        let job = Self::get_job(&env, dispute.job_id)?;
+        if party != job.client && job.assigned_agent != Some(party.clone()) {
+            return Err(Error::Unauthorized);
+        }
+        if dispute.evidence_hashes.len() >= MAX_DISPUTE_EVIDENCE_ITEMS {
+            return Err(Error::TooManyDisputeEvidence);
+        }
+        dispute.evidence_hashes.push_back(evidence_hash.clone());
+        env.storage().instance().set(&DataKey::Dispute(dispute_id), &dispute);
+        env.events().publish(
+            (symbol_short!("disp_evd"), dispute_id, party.clone()),
+            (dispute_id, party, evidence_hash),
+        );
+        Ok(())
     }
 
     /// Resolve dispute (by authorized resolver)
@@ -4749,7 +5020,12 @@ impl AiAgentMarketplace {
             if let Some(ver) = env.storage().instance()
                 .get::<_, SkillVerification>(&DataKey::SkillVerification(ver_id))
             {
-                if &ver.skill == skill && !Self::is_verifier_demoted(env, &ver.verified_by) {
+                if &ver.skill == skill
+                    && !env.storage().instance()
+                        .get::<_, bool>(&DataKey::RevokedSkillVerification(ver_id))
+                        .unwrap_or(false)
+                    && !Self::is_verifier_demoted(env, &ver.verified_by)
+                {
                     return true;
                 }
             }
