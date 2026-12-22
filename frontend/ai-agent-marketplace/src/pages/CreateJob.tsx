@@ -41,7 +41,7 @@ const skillCategories = {
   'Finance': ['trading', 'quantitative-analysis', 'risk-management', 'portfolio-optimization'],
 };
 
-const createJobSchema = z.object({
+const createJobSchema = (minJobBudget: bigint, maxJobBudget: bigint) => z.object({
   title: z.string().min(5, 'Title must be at least 5 characters').max(100, 'Title too long'),
   description: z.string().min(50, 'Description must be at least 50 characters').max(5000, 'Description too long'),
   category: z.string().min(1, 'Select a job category'),
@@ -53,15 +53,15 @@ const createJobSchema = z.object({
     .refine((value) => {
       try {
         const stroops = parseUnits(value);
-        return stroops >= parseUnits('10') && stroops <= parseUnits('1000000');
+        return stroops >= minJobBudget && stroops <= maxJobBudget;
       } catch {
         return false;
       }
-    }, 'Budget must be between $10 and $1,000,000 USDC'),
+    }, `Budget must be between ${formatUnits(minJobBudget)} and ${formatUnits(maxJobBudget)} USDC`),
   deadlineDays: z.number().min(1, 'Minimum 1 day').max(30, 'Maximum 30 days'),
 });
 
-type CreateJobForm = z.infer<typeof createJobSchema>;
+type CreateJobForm = z.infer<ReturnType<typeof createJobSchema>>;
 
 export const CreateJob: React.FC = () => {
   const navigate = useNavigate();
@@ -72,6 +72,32 @@ export const CreateJob: React.FC = () => {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [expandedCategories, setExpandedCategories] = useState<string[]>(['Languages', 'AI/ML']);
   const [complianceError, setComplianceError] = useState<string | null>(null);
+  const [budgetLimits, setBudgetLimits] = useState({
+    min: 10n * 10_000_000n,
+    max: 10_000n * 10_000_000n,
+  });
+  const jobSchema = useMemo(
+    () => createJobSchema(budgetLimits.min, budgetLimits.max),
+    [budgetLimits],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    const client = getContractClient();
+    if (!client) return;
+    client.getConfig()
+      .then((config) => {
+        if (cancelled) return;
+        setBudgetLimits({
+          min: BigInt(config.minJobBudget),
+          max: BigInt(config.maxJobBudget),
+        });
+      })
+      .catch((error) => {
+        console.warn('Failed to load marketplace budget limits:', error);
+      });
+    return () => { cancelled = true; };
+  }, [getContractClient]);
 
   const {
     register,
@@ -80,7 +106,7 @@ export const CreateJob: React.FC = () => {
     setValue,
     formState: { errors },
   } = useForm<CreateJobForm>({
-    resolver: zodResolver(createJobSchema),
+    resolver: zodResolver(jobSchema),
     defaultValues: {
       title: '',
       description: '',
@@ -382,6 +408,8 @@ export const CreateJob: React.FC = () => {
                   type="text"
                   inputMode="decimal"
                   placeholder="100.00"
+                  min={formatUnits(budgetLimits.min)}
+                  max={formatUnits(budgetLimits.max)}
                   {...register('budget')}
                   error={errors.budget?.message}
                 />

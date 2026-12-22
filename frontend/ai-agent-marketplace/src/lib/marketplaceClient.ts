@@ -117,6 +117,7 @@ const i128 = (n: number | bigint | string): xdr.ScVal =>
 const addr = (a: string): xdr.ScVal => nativeToScVal(a, { type: 'address' });
 const str = (s: string): xdr.ScVal => nativeToScVal(s, { type: 'string' });
 const strVec = (arr: string[]): xdr.ScVal => nativeToScVal(arr, { type: 'vec<string>' });
+const addrVec = (arr: string[]): xdr.ScVal => nativeToScVal(arr, { type: 'vec' });
 const bytes32 = (b: Uint8Array): xdr.ScVal => nativeToScVal(b, { type: 'bytes' });
 const bool = (b: boolean): xdr.ScVal => nativeToScVal(b, { type: 'bool' });
 
@@ -749,6 +750,11 @@ export function formatTokenAmount(
 }
 
 // ── client ─────────────────────────────────────────────────────────────────────
+export interface MarketplaceConfig {
+  minJobBudget: number;
+  maxJobBudget: number;
+}
+
 export class MarketplaceClient {
   constructor(
     private invokeContract: InvokeFn,
@@ -1200,6 +1206,14 @@ export class MarketplaceClient {
   }
 
   // ── single-record getters (Result<T, Error>) ──────────────────────────────
+  async getConfig(): Promise<MarketplaceConfig> {
+    const raw = unwrapResult(await this.call('get_config'));
+    return {
+      minJobBudget: toNum(raw.min_job_budget),
+      maxJobBudget: toNum(raw.max_job_budget),
+    };
+  }
+
   async getAgent(agentId: number): Promise<Agent> {
     return mapAgent(unwrapResult(await this.call('get_agent', u64(agentId))));
   }
